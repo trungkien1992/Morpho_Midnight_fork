@@ -1,0 +1,64 @@
+name: security-authz
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  authz-surfaces:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@8789b3e21e6c11b2697f5eb56eddae542f746c10 # v1
+
+      - name: Build artifacts
+        run: forge build --force
+
+      - name: Reject zero function selectors
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r -d '' file; do
+            matches="$(jq -r '
+              (.methodIdentifiers // {})
+              | to_entries[]
+              | select(.value == "00000000" or .value == "0x00000000")
+              | "\(.value) \(.key)"
+            ' "$file")"
+            if [ -n "$matches" ]; then
+              echo "::error file=$file::zero selector detected"
+              echo "$matches"
+              found=1
+            fi
+          done < <(find out -name '*.json' -print0)
+
+          if [ "$found" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Reject generic execution in user-authorized modules
+        run: |
+          set -euo pipefail
+          pattern='delegatecall|\.call\{|function execute|fallback\(|receive\(|upgradeTo|setImplementation|multicall'
+          if git grep -nE "$pattern" -- src/periphery src/ratifiers; then
+            echo "::error::generic execution or upgradeability surface found in periphery/ratifier code"
+            echo "User-authorized helpers must be immutable and scoped, or require explicit security review."
+            exit 1
+          fi
+
+      - name: Print authorization review surface
+        run: |
+          set -euo pipefail
+          echo "## Authorization consumers"
+          git grep -nE 'isAuthorized\[|\.isAuthorized\(|setIsAuthorized\(' -- src test || true
+          echo
+          echo "## Core generic execution surfaces"
+          git grep -nE 'delegatecall|multicall' -- src || true
